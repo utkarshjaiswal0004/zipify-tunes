@@ -879,9 +879,11 @@ function publicJob (job, { after = 0 } = {}) {
     playlistFile: job.playlistFile,
 
     // songs with no sure YouTube match (or whose download failed): the count
-    // while the run goes on, the list itself once it's over
+    // while the run goes on, the list itself once it's over. With it come the
+    // songs the run settled, all of them: a page that wasn't there for the
+    // whole run (reloaded, closed) must still take their rows off its list.
     reviewCount: job.reviews.length,
-    ...(job.status === 'running' ? {} : { reviews: reviewsInOrder(job) })
+    ...(job.status === 'running' ? {} : { reviews: reviewsInOrder(job), settled: job.settled })
   }
 }
 
@@ -917,9 +919,10 @@ function noteFailure (job, text) {
   addEvent(job, `✗ ${text}`)
 }
 
-// A song now in its folder, downloaded or copied in: counted as saved, and
-// remembered under its song number (for the playlist file). Returns its size.
-async function countSaved (job, song, finalPath) {
+// A song now in its folder, downloaded (videoId) or copied in: counted as
+// saved, and remembered under its song number (for the playlist file).
+// Returns its size.
+async function countSaved (job, song, finalPath, videoId) {
   // the song is already in place, so a failed size check mustn't turn it into a ✗
   const size = await fs.promises.stat(finalPath).then(
     (stat) => stat.size,
@@ -932,13 +935,24 @@ async function countSaved (job, song, finalPath) {
   job.savedBytes += size
   job.savedCount++
   job.savedFiles = [...job.savedFiles, fileName]
-  job.savedNumbers = [...job.savedNumbers, song.number]
   job.savedFileOf = { ...job.savedFileOf, [song.number]: fileName }
+  noteSettled(job, song, videoId)
   return size
 }
 
-async function noteSaved (job, song, finalPath) {
-  const size = await countSaved(job, song, finalPath)
+// A song that's done with: it's in its folder (or the ZIP), put there by this
+// run or found there. A row that only repeats an earlier row's song isn't.
+// videoId: the upload this run downloaded for it, null when it didn't.
+function noteSettled (job, { number, title, artist }, videoId = null) {
+  job.settled = [...job.settled, { number, title, artist, videoId }]
+}
+
+function settledNumbersOf (job) {
+  return new Set(job.settled.map((song) => song.number))
+}
+
+async function noteSaved (job, song, finalPath, videoId) {
+  const size = await countSaved(job, song, finalPath, videoId)
   addEvent(job, `✓ ${path.basename(finalPath, '.mp3')} — ${formatBytes(size)}`)
   noteOutcome(job, song, { outcome: 'saved', bytes: size })
 }
@@ -1249,6 +1263,8 @@ async function removeJob (job) {
 // waits for that (takeOutputFolder): the page already shows this one as over.
 function failJob (job, message) {
   console.log(message)
+  // a folder keeps the songs saved in it, but a ZIP that isn't made has none
+  if (!job.outputFolder) job.settled = []
   keepUndeliveredPicks(job)
   endRun(job, 'error')
   job.error = message
@@ -1486,8 +1502,8 @@ async function createJob (
     savedBytes: 0,
     savedCount: 0,
     savedFiles: [], // names of the MP3s this run saved
-    savedNumbers: [], // and the CSV rows (song numbers) they came from
     savedFileOf: {}, // song number -> the name it was saved under
+    settled: [], // the songs done with: { number, title, artist, videoId } (noteSettled)
     reusedCount: 0, // of the saved songs, the ones copied from another playlist
     skippedCount: 0,
     listedTwiceCount: 0, // of the skipped songs, rows repeating an earlier row's song
@@ -1749,6 +1765,10 @@ function durationProblem (value, label) {
   return null
 }
 
+function trueOrFalseProblem (value, label) {
+  return value == null || typeof value === 'boolean' ? null : `${label} must be true or false.`
+}
+
 // What's wrong with a POST /alternatives body, or null
 function wantedSongProblem (body) {
   if (!isPlainObject(body)) return 'Send the song as JSON, with at least a title.'
@@ -1771,6 +1791,7 @@ function pickedSongProblem (song, label) {
     optionalTextProblem(song.year, `${label}'s year`) ||
     optionalTextProblem(song.genre, `${label}'s genre`) ||
     durationProblem(song.durationSec, `${label}'s length`) ||
+    trueOrFalseProblem(song.saveAgain, `${label}'s saveAgain`) ||
     trackProblem(song, label) ||
     (hasVideoId
       ? null
@@ -1847,7 +1868,8 @@ app.post('/alternatives', readJsonBody, jsonBodyError, async (req, res) => {
 
 // Download the versions picked on the review list. It runs like an upload
 // (same /progress, pause / resume / stop, /download), as a ZIP named
-// "<name> (picked).zip", or straight into the given folder itself.
+// "<name> (picked).zip", or straight into the given folder itself. A song the
+// folder already has is skipped, unless its pick says saveAgain: true.
 app.post('/picks', readJsonBody, jsonBodyError, async (req, res) => {
   const problem = picksProblem(req.body)
   if (problem) return res.status(400).json({ error: problem })
@@ -1865,6 +1887,7 @@ app.post('/picks', readJsonBody, jsonBodyError, async (req, res) => {
     const job = await createJob(songs.length, {
       name: `${cleanText(req.body.name)} (picked)`,
       exactFolder: saveFolder || null,
+      skipExisting: saveFolder !== '',
       parallel: parseParallel(req.body.parallel),
       cookiesBrowser,
       picks: songs,
@@ -2004,6 +2027,8 @@ function songsOfPicks (picks) {
       genre: cleanText(pick.genre),
       durationSec: pick.durationSec || null,
       video: normalizeVideo({ videoId: pick.videoId }),
+      // saved even if the folder has the song already (findSavedPicks)
+      saveAgain: pick.saveAgain === true,
       // picks are numbered 1, 2… here, which says nothing about their place
       // in the playlist: only the CSV number the page sent along does
       track: pickTrack(pick)
@@ -2060,6 +2085,13 @@ function mainArtistBaseOf (song) {
   return makeFileBaseFromTitle(first)
 }
 
+// "Babydoll - Dominic Fike", without ".mp3": the file name of a song whose
+// title another artist's song has too
+function titleAndArtistBaseOf (song) {
+  const artistBase = mainArtistBaseOf(song)
+  return artistBase ? shortFileBase(`${titleBaseOf(song)} - ${artistBase}`) : titleBaseOf(song)
+}
+
 // Decide, once for a whole CSV (or list of picks), the name each song is
 // saved under (fileBase, without ".mp3"), and which rows only repeat an
 // earlier row's song (sameSongAs: that row's number). Two different songs
@@ -2087,11 +2119,10 @@ function nameSongs (songs) {
       return { ...song, fileBase: titleBase, hasSharedTitle: false, sameSongAs: null }
     }
     const hasSharedTitle = songsOfTitle.get(titleKey(song)).size > 1
-    const artistBase = mainArtistBaseOf(song)
     const firstRow = firstRowOf.get(songKey(song))
     return {
       ...song,
-      fileBase: hasSharedTitle && artistBase ? shortFileBase(`${titleBase} - ${artistBase}`) : titleBase,
+      fileBase: hasSharedTitle ? titleAndArtistBaseOf(song) : titleBase,
       hasSharedTitle,
       sameSongAs: firstRow === song.number ? null : firstRow
     }
@@ -2125,11 +2156,17 @@ function songFilesByKey (folder) {
   return new Map(listSongFiles(folder).map((name) => [nameKey(name), name]))
 }
 
+// "babydoll (2).mp3" -> "babydoll.mp3": without the " (2)" of a song whose
+// name another file had already
+function stripCopyNumber (key) {
+  return key.replace(/ \(\d+\)(?=\.mp3$)/, '')
+}
+
 // "005 - babydoll (2).mp3" -> "babydoll.mp3": a song's name by its title
 // alone, without the track number or the " (2)" an earlier version added
 // when another song had the name already
 function titleOnlyKey (key) {
-  return stripTrackPrefix(key).replace(/ \(\d+\)(?=\.mp3$)/, '')
+  return stripCopyNumber(stripTrackPrefix(key))
 }
 
 // One of the song's artists named in a tag's artist, as whole words ("ali"
@@ -2155,9 +2192,15 @@ async function earlierSavedFile (song, folder, files, claimed) {
   const candidates = [...files.keys()]
     .filter((key) => !claimed.has(key) && titleOnlyKey(key) === titleFile)
     .sort()
-  for (const key of candidates) {
-    const tags = await readTagsOfListed(folder, files.get(key))
-    if (tags && hasArtistOf(song, tags.artist)) return files.get(key)
+    .map((key) => files.get(key))
+  return firstFileTagged(folder, candidates, (tags) => hasArtistOf(song, tags.artist))
+}
+
+// the first of these files in `folder` whose tags pass the test, or null
+async function firstFileTagged (folder, fileNames, isWanted) {
+  for (const fileName of fileNames) {
+    const tags = await readTagsOfListed(folder, fileName)
+    if (tags && isWanted(tags)) return fileName
   }
   return null
 }
@@ -2191,6 +2234,52 @@ async function findSavedFiles (songs, folder) {
   return found
 }
 
+// Which file in `folder` each picked song is already saved in (see
+// findSavedFiles). A song can still be on a review list after it was saved:
+// in another tab, say, or when the page was closed for so long that the run's
+// record is gone. Saving it again would only make a "Song (2).mp3". One to
+// save again is left out: a version the person picked in place of another.
+async function findSavedPicks (songs, folder) {
+  const filesOf = songFilesByOwnName(folder)
+  const found = new Map()
+  for (const song of songs) {
+    const fileName = song.saveAgain ? null : await savedPickFile(song, folder, filesOf)
+    if (fileName) found.set(song.number, fileName)
+  }
+  return found
+}
+
+// The MP3s in a folder by every name (nameKey) their song may have: the
+// file's own, and that one without a track number in front or a " (2)" behind
+function songFilesByOwnName (folder) {
+  const filesOf = new Map()
+  for (const fileName of listSongFiles(folder)) {
+    const key = nameKey(fileName)
+    const names = [key, stripTrackPrefix(key)].flatMap((name) => [name, stripCopyNumber(name)])
+    for (const name of new Set(names)) filesOf.set(name, [...(filesOf.get(name) ?? []), fileName])
+  }
+  return filesOf
+}
+
+// The artists a song names, in any order and however they're separated:
+// "Pritam,KK" and "KK & Pritam" are the same ones
+function artistsKey (artist) {
+  return nameKey(artist ?? '').split(/\s*[,;&/]\s*/).filter(Boolean).sort().join(',')
+}
+
+// A file named after the song may still be another song, so its tags must
+// give the same title and all the same artists: two film songs, say, can share
+// their title and their first artist (the composer). When the tags can't
+// tell, the song is downloaded: one file too many does less harm than a
+// missing song.
+function savedPickFile (song, folder, filesOf) {
+  const ownNames = [titleBaseOf(song), titleAndArtistBaseOf(song)].map((base) => nameKey(`${base}.mp3`))
+  const candidates = new Set(ownNames.flatMap((name) => filesOf.get(name) ?? []))
+  const isSameSong = ({ title, artist }) =>
+    nameKey(title) === nameKey(song.title) && artistsKey(artist) === artistsKey(song.artist)
+  return firstFileTagged(folder, candidates, isSameSong)
+}
+
 // A CSV row with the same title and artist as an earlier row is that song
 // again: it's downloaded once, for the first row, and this one is skipped.
 // Returns the other songs.
@@ -2208,12 +2297,14 @@ function leaveOutSongsListedTwice (job, songs) {
   })
 }
 
-// With "skip songs already saved", leave out songs whose file is already in
-// the playlist folder (from an earlier or interrupted run), numbered or not
-// (findSavedFiles); returns the rest.
+// Leave out songs whose file is already in the folder, numbered or not, and
+// return the rest: a CSV's with "skip songs already saved" (from an earlier or
+// interrupted run), and picked ones unless they come with saveAgain.
 async function leaveOutSavedSongs (job, songs, folder) {
   if (!job.skipExisting) return songs
-  const savedFiles = await findSavedFiles(songs, folder)
+  const savedFiles = isCsvRun(job)
+    ? await findSavedFiles(songs, folder)
+    : await findSavedPicks(songs, folder)
 
   return songs.filter((song) => {
     if (!savedFiles.has(song.number)) return true
@@ -2222,6 +2313,7 @@ async function leaveOutSavedSongs (job, songs, folder) {
     job.done++
     addEvent(job, `↷ ${fileBaseFor(song)} — already in the folder`)
     noteOutcome(job, song, { outcome: 'skipped' })
+    noteSettled(job, song)
     return false
   })
 }
@@ -2498,7 +2590,7 @@ async function downloadAndSave (job, song, video, { userQuality, songsFolder }) 
   }
 
   const finalPath = await renameToUniqueTitle(mp3Path, songsFolder, fileBase, job.reservedNames)
-  await noteSaved(job, song, finalPath)
+  await noteSaved(job, song, finalPath, video.videoId)
   console.log('Tagged & Downloaded:', finalPath)
 }
 
@@ -2561,24 +2653,23 @@ function pickedCandidate (song) {
 function keepStoppedPicks (job, songs) {
   if (job.control !== 'stop') return
   const listed = new Set(job.reviews.map((item) => item.number))
-  const saved = new Set(job.savedNumbers)
+  const settled = settledNumbersOf(job)
 
   for (const song of songs) {
-    if (!song.video || listed.has(song.number) || saved.has(song.number)) continue
+    if (!song.video || listed.has(song.number) || settled.has(song.number)) continue
     listForReview(job, song, { reason: STOPPED_PICK, candidates: [pickedCandidate(song)] })
   }
 }
 
 // A failed "Download selected" run (no room on the drive, the drive gone, an
-// unexpected error) mustn't lose the picks either: each one it didn't deliver
-// and hasn't listed goes back on the review list with its picked version. A
-// folder run keeps the songs it saved; a failed ZIP run delivers none.
+// unexpected error) mustn't lose the picks either: each one it didn't settle
+// and hasn't listed goes back on the review list with its picked version
 function keepUndeliveredPicks (job) {
   const listed = new Set(job.reviews.map((item) => item.number))
-  const delivered = new Set(job.outputFolder ? job.savedNumbers : [])
+  const settled = settledNumbersOf(job)
 
   for (const song of job.picks) {
-    if (listed.has(song.number) || delivered.has(song.number)) continue
+    if (listed.has(song.number) || settled.has(song.number)) continue
     listForReview(job, song, { reason: FAILED_RUN_PICK, candidates: [pickedCandidate(song)] })
   }
 }

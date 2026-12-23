@@ -74,8 +74,11 @@ let lastEventSeq = 0; // last ✓ / ✗ / ↷ / ? line already shown
 
 // Songs waiting for someone to pick the right upload: { key, playlist:
 // { name, saveFolder, trackTotal }, song, reason, candidates, chosenId,
-// isSelected, isSearching }. A change replaces the entry rather than editing
-// it, and goes through setReviewItems, which keeps the list on this browser.
+// firstId, startedIds, isSelected, isSearching }. firstId: the upload chosen
+// before the person picked one. startedIds: the uploads "Download selected"
+// has started on for the song, but for those a run listed the song again for
+// (they weren't saved). A change replaces the entry rather than editing it,
+// and goes through setReviewItems, which keeps the list on this browser.
 let reviewItems = [];
 let lastReviewKey = 0; // keys only ever count up, so each one is unique
 
@@ -1426,6 +1429,32 @@ function chosenCandidate(item) {
   return item.candidates.find((candidate) => candidate.videoId === item.chosenId) ?? null;
 }
 
+// Another upload was picked after "Download selected" started on the song:
+// that one is still to come, also when the first one was saved
+function isPickChanged(item) {
+  return item.startedIds.length > 0 && !item.startedIds.includes(item.chosenId);
+}
+
+// Whether the upload picked for a song is still to come though a run settled
+// the song. savedId: the upload the run saved, null when the folder had the
+// song already. It isn't once a run saved that very upload, or found another
+// one by itself.
+function isPickStillToCome(item, savedId) {
+  return isPickChanged(item) && (savedId == null || item.startedIds.includes(savedId));
+}
+
+// The server skips a song its folder already has. An upload the person picked
+// themselves is to be saved all the same, beside the other one, until a run
+// has started on it: from then on, that file may be this very upload.
+function needsSaveAgain(item) {
+  return item.startedIds.length ? isPickChanged(item) : item.chosenId !== item.firstId;
+}
+
+// A run listed the song again: the upload it started on wasn't saved
+function withoutLastStart(item) {
+  return { ...item, startedIds: item.startedIds.slice(0, -1) };
+}
+
 function songLabel(song) {
   return `${song.title} — ${song.artist}`;
 }
@@ -1442,6 +1471,7 @@ function matchKind(label) {
 function reviewItemFrom(review, playlist) {
   const text = (value) => String(value ?? "");
   const candidates = usableCandidates(review.candidates);
+  const firstId = candidates[0]?.videoId ?? null;
   lastReviewKey += 1;
   return {
     key: lastReviewKey,
@@ -1457,7 +1487,9 @@ function reviewItemFrom(review, playlist) {
     },
     reason: text(review.reason),
     candidates,
-    chosenId: candidates[0]?.videoId ?? null,
+    chosenId: firstId,
+    firstId,
+    startedIds: [],
     isSelected: isWorthTicking(candidates[0]),
     isSearching: false,
   };
@@ -1469,9 +1501,15 @@ function matchText(value) {
   return String(value ?? "").normalize("NFC").trim().toLowerCase();
 }
 
-// a song of a playlist (name and folder), as the list tells songs apart
+// The artists a song names, in any order and however they're separated:
+// "Pritam,KK" and "KK & Pritam" are the same ones
+function artistsText(value) {
+  return matchText(value).split(/\s*[,;&/]\s*/).filter(Boolean).sort().join(",");
+}
+
+// a song of a playlist (see playlistKey), as the list tells songs apart
 function songKey(playlist, song) {
-  return JSON.stringify([playlistKey(playlist), matchText(song.title), matchText(song.artist)]);
+  return JSON.stringify([playlistKey(playlist), matchText(song.title), artistsText(song.artist)]);
 }
 
 // the same song of the same playlist (and folder)
@@ -1482,9 +1520,10 @@ function isSameSong(a, b) {
 // A run's songs join the list, each once. A song the list has already
 // (running a playlist again lists its unsettled songs again) keeps its row,
 // with its pick and tick, and takes the new reason and any new uploads.
-// `settled`: the songs the run saved, copied in or skipped as already
-// saved ({ title, artist }): their rows for the playlist go, since they're
-// done with (unless the run listed them again).
+// `settled`: the songs the run saved, copied in or skipped as already saved
+// ({ title, artist, videoId }): their rows for the playlist go, since they're
+// done with (unless the run listed them again, or the upload picked for them
+// is still to come: isPickStillToCome).
 function addReviews(reviews, playlist, settled = []) {
   const listed = new Map();
   for (const review of Array.isArray(reviews) ? reviews : []) {
@@ -1492,14 +1531,17 @@ function addReviews(reviews, playlist, settled = []) {
     const key = songKey(playlist, item.song);
     if (!listed.has(key)) listed.set(key, item);
   }
-  const settledKeys = new Set(settled.map((song) => songKey(playlist, song)));
-  const isDone = (key) => settledKeys.has(key) && !listed.has(key);
+  const savedIds = new Map(settled.map((song) => [songKey(playlist, song), song.videoId]));
+  const isDone = (item) => {
+    const key = songKey(item.playlist, item.song);
+    return savedIds.has(key) && !listed.has(key) && !isPickStillToCome(item, savedIds.get(key));
+  };
 
-  const kept = reviewItems.filter((item) => !isDone(songKey(item.playlist, item.song)));
+  const kept = reviewItems.filter((item) => !isDone(item));
   const keptKeys = new Set(kept.map((item) => songKey(item.playlist, item.song)));
   const updated = kept.map((item) => {
     const newer = listed.get(songKey(item.playlist, item.song));
-    return newer ? withMoreCandidates({ ...item, reason: newer.reason }, newer.candidates) : item;
+    return newer ? withMoreCandidates({ ...withoutLastStart(item), reason: newer.reason }, newer.candidates) : item;
   });
   const added = [...listed.entries()].filter(([key]) => !keptKeys.has(key)).map(([, item]) => item);
   if (!listed.size && kept.length === reviewItems.length) return; // nothing changed
@@ -1519,9 +1561,14 @@ function updateReviewItem(key, changes) {
   return reviewItemByKey(key);
 }
 
-// picked songs download per playlist: the same name and the same folder
+// The list tells playlists apart (and downloads picked songs) by folder. The
+// name won't do: after a reload it's the server's, tidied up into a file name
+// ("100% Hits" is "100 Hits" there). A playlist saved as a ZIP has nothing but
+// its name, so that is tidied up the same way here.
 function playlistKey(playlist) {
-  return JSON.stringify([playlist.name, playlist.saveFolder]);
+  if (playlist.saveFolder) return JSON.stringify([playlist.saveFolder]);
+  const tidied = playlist.name.replace(/[\/\\?%*:|"<>\s]+/g, " ").replace(/^[.\s]+/, "");
+  return JSON.stringify([matchText(tidied) || playlist.name, null]);
 }
 
 function showsPlaylistNames() {
@@ -1764,10 +1811,11 @@ function withMoreCandidates(item, found) {
   const candidates = mergeCandidates(item.candidates, found);
   const isPickKept = candidates.some((candidate) => candidate.videoId === item.chosenId);
   const chosenId = isPickKept ? item.chosenId : candidates[0]?.videoId ?? null;
+  const firstId = isPickKept ? item.firstId : chosenId;
   const chosen = candidates.find((candidate) => candidate.videoId === chosenId);
   const hadNothing = item.candidates.length === 0;
   const isSelected = item.isSelected || (hadNothing && isWorthTicking(chosen));
-  return { ...item, candidates, chosenId, isSelected };
+  return { ...item, candidates, chosenId, firstId, isSelected };
 }
 
 async function searchWider(key, button) {
@@ -1806,7 +1854,7 @@ function chunk(list, size) {
   );
 }
 
-// The ticked songs as /picks jobs: one per playlist (name and folder), split
+// The ticked songs as /picks jobs: one per playlist (see playlistKey), split
 // so no job goes over the server's limit.
 function selectedGroups() {
   const byPlaylist = new Map();
@@ -1822,7 +1870,8 @@ function selectedGroups() {
 // What /picks needs per song: the chosen upload, the tags to write, and the
 // song's row in its CSV out of the CSV's song count (for numbered files and
 // the playlist file). Anything unknown is left out rather than sent as null.
-function pickedSong({ song, chosenId, playlist }) {
+function pickedSong(item) {
+  const { song, chosenId, playlist } = item;
   const { title, artist, album, year, genre, durationSec } = song;
   return {
     title,
@@ -1834,6 +1883,7 @@ function pickedSong({ song, chosenId, playlist }) {
     videoId: chosenId,
     number: Number.isInteger(song.number) ? song.number : undefined,
     trackTotal: Number.isInteger(playlist.trackTotal) ? playlist.trackTotal : undefined,
+    saveAgain: needsSaveAgain(item) || undefined,
   };
 }
 
@@ -1865,12 +1915,24 @@ async function startPicks(playlist, items, options) {
   return jobId;
 }
 
+// A job has started on these rows, each with the upload it was sent with
+function rememberSent(sent) {
+  const sentIds = new Map(sent.map((item) => [item.key, item.chosenId]));
+  const withStart = (item, videoId) => ({
+    ...item,
+    startedIds: [...item.startedIds.filter((id) => id !== videoId), videoId],
+  });
+  setReviewItems(
+    reviewItems.map((item) => (sentIds.has(item.key) ? withStart(item, sentIds.get(item.key)) : item))
+  );
+}
+
 // A row the server listed again: its reason, and any uploads it sent along
 // (a stopped pick comes back as just its video, so the row's own list wins).
 function withServerReview(item, review) {
   const found = usableCandidates(review.candidates);
   const reason = review.reason == null ? item.reason : String(review.reason);
-  return { ...item, reason, candidates: mergeCandidates(item.candidates, found) };
+  return { ...withoutLastStart(item), reason, candidates: mergeCandidates(item.candidates, found) };
 }
 
 // a review naming this song (see matchText)
@@ -1895,21 +1957,19 @@ function reviewOfPick(item, position, reviews, sent) {
 // during the run stays too: that pick is still to come.
 function settlePicks(sent, reviews) {
   const listed = Array.isArray(reviews) ? reviews : [];
-  const outcomes = new Map(
-    sent.map((item, i) => [item.key, { sentId: item.chosenId, review: reviewOfPick(item, i + 1, listed, sent) }])
-  );
+  const reviewOf = new Map(sent.map((item, i) => [item.key, reviewOfPick(item, i + 1, listed, sent)]));
 
   setReviewItems(
     reviewItems.flatMap((item) => {
-      const outcome = outcomes.get(item.key);
-      if (!outcome) return [item];
-      if (outcome.review) return [withServerReview(item, outcome.review)];
-      return item.chosenId === outcome.sentId ? [] : [item];
+      if (!reviewOf.has(item.key)) return [item];
+      const review = reviewOf.get(item.key);
+      if (review) return [withServerReview(item, review)];
+      return isPickChanged(item) ? [item] : [];
     })
   );
   renderReview();
 
-  const listedAgain = [...outcomes.values()].filter((outcome) => outcome.review).length;
+  const listedAgain = [...reviewOf.values()].filter(Boolean).length;
   if (listedAgain) log(`${listedAgain} song(s) need a look: see the review list below.`, "review");
 }
 
@@ -1924,9 +1984,11 @@ function pickedBatchEntry(group) {
     playlistName: group.playlist.name,
     isPicks: true,
     zipName: name, // the server names the ZIP "<name> (picked).zip"
-    startJob: (options) => {
+    startJob: async (options) => {
       sent = currentPicks(keys);
-      return startPicks(group.playlist, sent, options);
+      const jobId = await startPicks(group.playlist, sent, options);
+      if (jobId) rememberSent(sent);
+      return jobId;
     },
     takeReviews: (job) => settlePicks(sent, job.reviews),
   });
@@ -1964,8 +2026,8 @@ function setReviewItems(items) {
 
 // a row as it's saved: all but its key (each load numbers the rows anew)
 // and whether a search is running
-function savedReviewRow({ playlist, song, reason, candidates, chosenId, isSelected }) {
-  return { playlist, song, reason, candidates, chosenId, isSelected };
+function savedReviewRow({ playlist, song, reason, candidates, chosenId, firstId, startedIds, isSelected }) {
+  return { playlist, song, reason, candidates, chosenId, firstId, startedIds, isSelected };
 }
 
 function saveReviewList() {
@@ -2011,7 +2073,10 @@ function restoreReviewList() {
     return; // blocked storage or a broken entry: the list starts empty
   }
   if (!Array.isArray(rows)) return;
-  reviewItems = rows.map(restoredReviewItem).filter(Boolean);
+  // each song once: an earlier version could list one twice, under both names
+  // of its playlist (see playlistKey)
+  const restored = rows.map(restoredReviewItem).filter(Boolean);
+  reviewItems = [...new Map(restored.map((item) => [songKey(item.playlist, item.song), item])).values()];
   if (reviewItems.length) renderReview();
 }
 
@@ -2021,9 +2086,14 @@ function restoredReviewItem(row) {
   if (!playlist || typeof row.song?.title !== "string") return null;
   const item = reviewItemFrom({ ...row.song, reason: row.reason, candidates: row.candidates }, playlist);
   const isChosenListed = item.candidates.some((candidate) => candidate.videoId === row.chosenId);
+  const chosenId = isChosenListed ? row.chosenId : item.chosenId;
   return {
     ...item,
-    chosenId: isChosenListed ? row.chosenId : item.chosenId,
+    chosenId,
+    // A row kept by an earlier version has none, and may be of a saved song:
+    // its upload counts as the first one, so that the server skips it then
+    firstId: typeof row.firstId === "string" ? row.firstId : chosenId,
+    startedIds: Array.isArray(row.startedIds) ? row.startedIds.filter((id) => typeof id === "string") : [],
     isSelected: row.isSelected === true && item.candidates.length > 0,
   };
 }

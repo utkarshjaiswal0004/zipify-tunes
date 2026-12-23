@@ -185,6 +185,10 @@ function createServer () {
     on (method, prefix, handler) {
       routes.unshift({ method, prefix, handler })
     },
+    // the handler answering now, for a test to put its own in front of
+    answerTo (method, prefix) {
+      return routes.find((route) => route.method === method && route.prefix === prefix).handler
+    },
     async fetch (url, init = {}) {
       const request = { method: (init.method ?? 'GET').toUpperCase(), url: String(url), body: init.body }
       requests.push(request)
@@ -210,7 +214,7 @@ function snapshot (job) {
     total: job.total,
     done: job.done,
     error: job.error ?? null,
-    saveFolder: job.saveFolder ?? '/Music/Road trip',
+    saveFolder: job.saveFolder === undefined ? '/Music/Road trip' : job.saveFolder, // null for a ZIP
     name: job.name,
     parallel: job.parallel ?? 3,
     control: job.control ?? 'run',
@@ -226,7 +230,7 @@ function snapshot (job) {
     history: [],
     recent: job.recent ?? [],
     reviewCount: (job.reviews ?? []).length,
-    ...(isRunning ? {} : { reviews: job.reviews ?? [] })
+    ...(isRunning ? {} : { reviews: job.reviews ?? [], ...(job.settled ? { settled: job.settled } : {}) })
   }
 }
 
@@ -681,6 +685,402 @@ test('titles with the same accents, written either way, are the same song', () =
   h.page.addReviews([decomposed], PLAYLIST)
 
   assert.equal(h.read('reviewItems').length, 1)
+})
+
+// --- "Download selected", and what its songs' rows do ---
+
+// The server's side of "Download selected": each POST /picks starts a job,
+// for the test to finish. `sent` has the songs of each one.
+function servePicks (server) {
+  const jobs = []
+  const sent = []
+  serveJobs(server, jobs)
+  server.on('POST', '/picks', (request) => {
+    const { name, songs } = JSON.parse(request.body)
+    sent.push(songs)
+    const id = `picks-${sent.length}`
+    jobs.unshift({ id, name: `${name} (picked)`, isPicks: true, status: 'running', total: songs.length, done: 0, songs })
+    return { body: { jobId: id } }
+  })
+  return { jobs, sent }
+}
+
+// the job is over: these songs are in the folder, and those need another look
+function endPicks (job, { settled = [], reviews = [] }) {
+  const inFolder = settled.map(({ number, title, artist }) => {
+    const { videoId } = job.songs.find((song) => song.title === title)
+    return { number, title, artist, videoId }
+  })
+  Object.assign(job, {
+    status: 'saved',
+    done: job.total,
+    savedCount: settled.length,
+    settled: inFolder,
+    recent: inFolder.slice(-12).map((song) => ({ ...song, outcome: 'saved', reason: null })),
+    reviews
+  })
+}
+
+// pick an upload in the row's drop-down list, as a person does
+function pickUpload (h, title, videoId) {
+  const { key } = rows(h).find((row) => row.title === title)
+  const select = h.el('reviewBody').querySelector(`select[data-focus="${key}:pick"]`)
+  select.value = videoId
+  select.dispatch('change')
+}
+
+// what each "Download selected" told the server: the uploads, and which of
+// them to save even if the folder has the song
+function uploadsSent (sent) {
+  return sent.map((songs) => songs.map((song) => (song.saveAgain ? `${song.videoId} again` : song.videoId)))
+}
+
+// "Download selected" saves Babydoll's first version, and the second one is
+// picked meanwhile
+async function pickAnotherWhileSaving (h, jobs) {
+  h.page.addReviews([BABYDOLL], PLAYLIST)
+  h.page.downloadSelected()
+  await h.advance(1100)
+  pickUpload(h, 'Babydoll', 'babydoll002')
+  endPicks(jobs[0], { settled: [BABYDOLL] })
+  await h.advance(1100)
+}
+
+const TWENTY_SONGS = Array.from({ length: 20 }, (_, i) =>
+  review(i + 1, `Tune ${i + 1}`, 'Band', [candidate(`tune${i + 1}`.padEnd(11, '_'))])
+)
+
+test('a reload in the middle of "Download selected" leaves none of its saved songs on the list', async () => {
+  const server = createServer()
+  const { jobs } = servePicks(server)
+  const storage = new Map()
+  const h = loadPage({ server, storage })
+  h.page.addReviews(TWENTY_SONGS, PLAYLIST)
+  h.page.downloadSelected()
+  await h.advance(1100)
+
+  const again = loadPage({ server, storage })
+  await again.advance(1100)
+  assert.equal(rows(again).length, 20, 'they wait on the list until the run is over')
+  endPicks(jobs[0], { settled: TWENTY_SONGS.slice(1), reviews: [TWENTY_SONGS[0]] })
+  await again.advance(1100)
+
+  assert.deepEqual(rows(again).map((row) => row.title), ['Tune 1'])
+})
+
+test('nor does closing the page until "Download selected" is over', async () => {
+  const server = createServer()
+  const { jobs } = servePicks(server)
+  const storage = new Map()
+  const h = loadPage({ server, storage })
+  await h.advance(100)
+  h.page.addReviews(TWENTY_SONGS, PLAYLIST)
+  h.page.downloadSelected()
+  await h.advance(1100)
+  endPicks(jobs[0], { settled: TWENTY_SONGS })
+
+  const again = loadPage({ server, storage })
+  await again.advance(100)
+
+  assert.deepEqual(rows(again), [])
+})
+
+for (const isReloaded of [false, true]) {
+  const when = isReloaded ? ', also when the page is reloaded during each run' : ''
+  test(`a version picked while another one was being saved is still to come${when}`, async () => {
+    const server = createServer()
+    const { jobs, sent } = servePicks(server)
+    const storage = new Map()
+    let h = loadPage({ server, storage })
+    const startDownload = async () => {
+      h.page.downloadSelected()
+      await h.advance(1100)
+      if (isReloaded) h = loadPage({ server, storage })
+      await h.advance(1100)
+    }
+    h.page.addReviews([BABYDOLL, OTHER_SONG], PLAYLIST)
+    h.page.selectAllReview(true)
+
+    await startDownload()
+    pickUpload(h, 'Babydoll', 'babydoll002')
+    endPicks(jobs[0], { settled: [BABYDOLL, OTHER_SONG] })
+    await h.advance(1100)
+    assert.deepEqual(rows(h).map((row) => [row.title, row.chosenId]), [['Babydoll', 'babydoll002']])
+
+    // the folder has the first version, so the server is told this is another,
+    // and told again when that run is stopped before it's saved
+    await startDownload()
+    endPicks(jobs[0], { reviews: [{ ...BABYDOLL, candidates: [candidate('babydoll002')], reason: 'Stopped' }] })
+    await h.advance(1100)
+    await startDownload()
+    endPicks(jobs[0], { settled: [BABYDOLL] })
+    await h.advance(1100)
+
+    assert.deepEqual(uploadsSent(sent), [
+      ['babydoll001', 'othersong01'],
+      ['babydoll002 again'],
+      ['babydoll002 again']
+    ])
+    assert.deepEqual(rows(h), [])
+  })
+}
+
+test('a new version that failed is still to come, and going back to the saved one saves nothing twice', async () => {
+  const server = createServer()
+  const { jobs, sent } = servePicks(server)
+  const h = loadPage({ server })
+  await pickAnotherWhileSaving(h, jobs)
+  h.page.downloadSelected()
+  await h.advance(1100)
+  endPicks(jobs[0], { reviews: [{ ...BABYDOLL, candidates: [candidate('babydoll002')], reason: 'Video unavailable' }] })
+  await h.advance(1100)
+
+  // the playlist is run again, and its folder has the first version
+  h.page.addReviews([], PLAYLIST, [{ title: 'Babydoll', artist: 'Jamie Miller', videoId: null }])
+  assert.deepEqual(rows(h).map((row) => [row.title, row.chosenId]), [['Babydoll', 'babydoll002']])
+
+  pickUpload(h, 'Babydoll', 'babydoll001')
+  h.page.downloadSelected()
+  await h.advance(1100)
+  assert.deepEqual(uploadsSent(sent), [['babydoll001'], ['babydoll002 again'], ['babydoll001']])
+})
+
+test('a song with both its versions saved leaves the list, whichever is picked by then', async () => {
+  const server = createServer()
+  const { jobs } = servePicks(server)
+  const h = loadPage({ server })
+  await pickAnotherWhileSaving(h, jobs)
+  h.page.downloadSelected()
+  await h.advance(1100)
+  pickUpload(h, 'Babydoll', 'babydoll001')
+  endPicks(jobs[0], { settled: [BABYDOLL] })
+  await h.advance(1100)
+
+  assert.deepEqual(rows(h), [])
+})
+
+test('a version picked by hand is saved even if the folder has the song, until a run has started on it', async () => {
+  const server = createServer()
+  const { jobs, sent } = servePicks(server)
+  const storage = new Map()
+  const h = loadPage({ server, storage })
+  h.page.addReviews([BABYDOLL, OTHER_SONG], PLAYLIST)
+  h.page.selectAllReview(true)
+  pickUpload(h, 'Babydoll', 'babydoll002')
+  h.page.downloadSelected()
+  await h.advance(1100)
+
+  // The server is restarted before the page is opened again, so nobody knows
+  // which songs were saved: those must be skipped now, not saved a second time
+  jobs.length = 0
+  const again = loadPage({ server, storage })
+  await again.advance(100)
+  again.page.downloadSelected()
+  await again.advance(1100)
+
+  assert.deepEqual(uploadsSent(sent), [
+    ['babydoll002 again', 'othersong01'],
+    ['babydoll002', 'othersong01']
+  ])
+})
+
+test('looking at another version and going back is not picking one, also on a list from before the update', async () => {
+  const server = createServer()
+  const { sent } = servePicks(server)
+  const storage = new Map()
+  loadPage({ storage }).page.addReviews([BABYDOLL], PLAYLIST)
+  const [{ firstId, startedIds, ...row }] = JSON.parse(storage.get(REVIEW_LIST_KEY))
+  for (const [kept, chosenId] of [[{ ...row, firstId, startedIds }, 'babydoll001'], [row, 'babydoll002']]) {
+    storage.set(REVIEW_LIST_KEY, JSON.stringify([{ ...kept, chosenId }]))
+    const h = loadPage({ server, storage })
+    pickUpload(h, 'Babydoll', chosenId === 'babydoll001' ? 'babydoll002' : 'babydoll001')
+    pickUpload(h, 'Babydoll', chosenId)
+    h.page.downloadSelected()
+    await h.advance(1100)
+  }
+
+  assert.deepEqual(uploadsSent(sent), [['babydoll001'], ['babydoll002']])
+})
+
+test('an upload that "Search wider" found for a song without any is not one picked by hand', async () => {
+  const server = createServer()
+  const { sent } = servePicks(server)
+  server.on('POST', '/alternatives', () => ({ body: { candidates: [candidate('babydoll001')] } }))
+  const h = loadPage({ server })
+  h.page.addReviews([{ ...BABYDOLL, candidates: [] }], PLAYLIST)
+
+  h.el('reviewBody').querySelector(`button[data-focus="${rows(h)[0].key}:wider"]`).dispatch('click')
+  await h.advance(100)
+  h.page.selectAllReview(true)
+  h.page.downloadSelected()
+  await h.advance(100)
+
+  assert.deepEqual(uploadsSent(sent), [['babydoll001']])
+})
+
+test("a run that can't start leaves the picks as they were", async () => {
+  const server = createServer()
+  const { jobs, sent } = servePicks(server)
+  const h = loadPage({ server })
+  await pickAnotherWhileSaving(h, jobs)
+
+  let isUnplugged = true
+  const answer = server.answerTo('POST', '/picks')
+  server.on('POST', '/picks', (request) =>
+    isUnplugged ? { status: 400, body: { error: 'Save folder not found.' } } : answer(request)
+  )
+  h.page.downloadSelected()
+  await h.advance(1100)
+  isUnplugged = false
+  h.page.downloadSelected()
+  await h.advance(1100)
+
+  assert.deepEqual(uploadsSent(sent), [['babydoll001'], ['babydoll002 again']])
+})
+
+test('a version picked while the start of the run is still on its way is still to come', async () => {
+  const server = createServer()
+  const { jobs } = servePicks(server)
+  const answer = server.answerTo('POST', '/picks')
+  server.on('POST', '/picks', (request) => ({ ...answer(request), delayMs: 500 })) // a slow drive
+  const h = loadPage({ server })
+  h.page.addReviews([BABYDOLL], PLAYLIST)
+  h.page.downloadSelected()
+  await h.advance(100)
+  pickUpload(h, 'Babydoll', 'babydoll002')
+  await h.advance(1600)
+  endPicks(jobs[0], { settled: [BABYDOLL] })
+  await h.advance(1100)
+
+  assert.deepEqual(rows(h).map((row) => [row.title, row.chosenId]), [['Babydoll', 'babydoll002']])
+})
+
+test('a run leaves the rows it was not sent as they were, and counts only its own', async () => {
+  const server = createServer()
+  const { jobs, sent } = servePicks(server)
+  const h = loadPage({ server })
+  h.page.addReviews([BABYDOLL, OTHER_SONG, TWENTY_SONGS[0]], PLAYLIST)
+  h.page.selectAllReview(true)
+  pickUpload(h, 'Babydoll', 'babydoll002')
+  h.page.updateReviewItem(rows(h)[0].key, { isSelected: false }) // kept for later
+  h.page.downloadSelected()
+  await h.advance(1100)
+  endPicks(jobs[0], { settled: [TWENTY_SONGS[0]], reviews: [OTHER_SONG] })
+  await h.advance(1100)
+  h.page.selectAllReview(true)
+  h.page.downloadSelected()
+  await h.advance(1100)
+
+  assert.deepEqual(uploadsSent(sent), [
+    ['othersong01', 'tune1______'],
+    ['babydoll002 again', 'othersong01']
+  ])
+  assert.equal(h.logLines().filter((line) => line.startsWith('1 song(s) need a look')).length, 1)
+})
+
+test('a new version saved after the page was reloaded too early to hear so is not still to come', async () => {
+  const server = createServer()
+  const { jobs, sent } = servePicks(server)
+  const storage = new Map()
+  const h = loadPage({ server, storage })
+  h.page.addReviews([BABYDOLL], PLAYLIST)
+  h.page.downloadSelected()
+  await h.advance(1100)
+  pickUpload(h, 'Babydoll', 'babydoll002')
+  endPicks(jobs[0], { settled: [BABYDOLL] })
+  await h.advance(1100)
+
+  // the run with the new version starts, but its answer comes after the reload
+  const answer = server.answerTo('POST', '/picks')
+  server.on('POST', '/picks', (request) => ({ ...answer(request), delayMs: 5000 }))
+  h.page.downloadSelected()
+  await h.advance(100)
+  const again = loadPage({ server, storage })
+  await again.advance(1100)
+  endPicks(jobs[0], { settled: [BABYDOLL] })
+  await again.advance(1100)
+
+  assert.deepEqual(uploadsSent(sent), [['babydoll001'], ['babydoll002 again']])
+  assert.deepEqual(rows(again), [])
+})
+
+test('a song its playlist finds by itself later leaves the list, also when its pick was changed after a lost run', async () => {
+  const server = createServer()
+  const { jobs } = servePicks(server)
+  const h = loadPage({ server })
+  const otherSong = { ...OTHER_SONG, candidates: [candidate('othersong01'), candidate('othersong02')] }
+  h.page.addReviews([BABYDOLL, otherSong], PLAYLIST)
+  h.page.selectAllReview(true)
+  h.page.downloadSelected()
+  await h.advance(1100)
+  jobs.length = 0 // the server is restarted
+  await h.advance(1100)
+  pickUpload(h, 'Babydoll', 'babydoll002')
+  pickUpload(h, 'Other Song', 'othersong02')
+
+  // the playlist runs again: one song it finds, the other its folder has
+  h.page.addReviews([], PLAYLIST, [
+    { ...BABYDOLL, videoId: 'surematch01' },
+    { ...OTHER_SONG, videoId: null }
+  ])
+
+  assert.deepEqual(rows(h).map((row) => [row.title, row.chosenId]), [['Other Song', 'othersong02']])
+})
+
+for (const [name, tidiedName, saveFolder] of [
+  ['100% Hits', '100 Hits', '/Music/100 Hits'],
+  ['100% Hits', '100 Hits', null],
+  ['...Ready For It?', 'Ready For It', null]
+]) {
+  const kind = saveFolder ? 'saved to a folder' : 'saved as a ZIP'
+  test(`"${name}", ${kind}, keeps its rows straight after a reload, when its name is the server's`, async () => {
+    const server = createServer()
+    const job = { id: 'csv-1', name: tidiedName, status: 'running', total: 40, done: 1, saveFolder }
+    const storage = new Map()
+    loadPage({ storage }).page.addReviews([BABYDOLL, OTHER_SONG], { name, saveFolder, trackTotal: 40 })
+    serveJobs(server, [job])
+
+    const h = loadPage({ server, storage })
+    await h.advance(1100)
+    const status = saveFolder ? 'saved' : 'ready'
+    Object.assign(job, { status, done: 40, savedCount: 39, settled: [BABYDOLL], reviews: [OTHER_SONG] })
+    await h.advance(1100)
+
+    assert.deepEqual(rows(h).map((row) => row.title), ['Other Song'])
+  })
+}
+
+test('playlists saved as ZIPs whose names differ by an emoji or a sign keep their own rows', () => {
+  const h = loadPage()
+  const names = ['Gym', 'Gym!', 'Gym \u{1F319}', 'Gym \u{1F506}', '???', '%%%']
+  for (const name of names) h.page.addReviews([BABYDOLL], { name, saveFolder: null, trackTotal: 40 })
+
+  assert.equal(rows(h).length, names.length)
+})
+
+test('a song an earlier version listed twice, under two names of its playlist, is there once', () => {
+  const storage = new Map()
+  const playlist = { name: '100% Hits', saveFolder: '/Music/100 Hits', trackTotal: 40 }
+  loadPage({ storage }).page.addReviews([BABYDOLL, OTHER_SONG], playlist)
+  const kept = JSON.parse(storage.get(REVIEW_LIST_KEY))
+  const again = kept.map((row) => ({ ...row, playlist: { ...row.playlist, name: '100 Hits' } }))
+  storage.set(REVIEW_LIST_KEY, JSON.stringify([...kept, ...again]))
+
+  const h = loadPage({ storage })
+
+  assert.deepEqual(rows(h).map((row) => row.title), ['Babydoll', 'Other Song'])
+})
+
+test('a playlist exported again, with its artists written another way, lists the same songs', () => {
+  const h = loadPage()
+  const raabta = review(3, 'Raabta', 'Pritam,Arijit Singh', [candidate('raabta00001')])
+  h.page.addReviews([raabta, OTHER_SONG], PLAYLIST)
+
+  h.page.addReviews([{ ...raabta, artist: 'Arijit Singh & Pritam' }], PLAYLIST)
+  assert.deepEqual(rows(h).map((row) => row.title), ['Raabta', 'Other Song'])
+
+  h.page.addReviews([], PLAYLIST, [{ ...raabta, artist: 'Arijit Singh; Pritam' }, { ...OTHER_SONG, artist: 'Another Band' }])
+  assert.deepEqual(rows(h).map((row) => row.title), ['Other Song'])
 })
 
 // --- Stop, and the live "Downloading at once" control ---

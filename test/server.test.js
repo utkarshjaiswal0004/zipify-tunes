@@ -2308,3 +2308,251 @@ test("a ✗ line names the song by its title and artist, not the CSV's first two
   assert.deepEqual(job.failures, ['Babydoll — Jamie Miller — HTTP Error 403: Forbidden'])
   assert.deepEqual(job.events.map((e) => e.text), ['✗ Babydoll — Jamie Miller — HTTP Error 403: Forbidden'])
 })
+
+// --- a song on the review list is saved once ---
+
+const OTHER_PICK = { title: 'Song B', artist: 'Someone', videoId: 'bbbbbbbbbbb' }
+
+// the numbers of the songs an ended run settled, in order
+function settledNumbers (job) {
+  return job.settled.map((song) => song.number).sort((a, b) => a - b)
+}
+
+// "Download selected" into `folder`: the job once it's over, and the videos
+// it downloaded
+async function runPicksInto (folder, songs, options = {}) {
+  const { urls, downloadMP3 } = countingDownloads()
+  const job = await withServices({ ...OFFLINE_SONGS, downloadMP3 }, async () => {
+    const started = await postJson('/picks', { name: 'Road Trip', saveFolder: folder, songs, ...options })
+    assert.equal(started.status, 200, started.body.error)
+    return (await waitForJob(started.body.jobId)).body
+  })
+  return { job, urls }
+}
+
+// Free disk space as the server reads it, one answer per check (the last one
+// from then on), while `run` goes on
+async function withFreeSpace (answers, run) {
+  const realStatfs = fs.promises.statfs
+  let checks = 0
+  fs.promises.statfs = async () => ({ bavail: answers[Math.min(checks++, answers.length - 1)], bsize: 1 })
+  try {
+    return await run()
+  } finally {
+    fs.promises.statfs = realStatfs
+  }
+}
+
+test('a run that is over names every song it settled, not only the last 12', async () => {
+  const numbers = Array.from({ length: 15 }, (_, i) => i + 1)
+  const csv = 'Track Name,Artist Name(s)\n' + numbers.map((n) => `Tune ${n},Someone\n`).join('')
+
+  const job = await withServices(OFFLINE_SONGS, async () => {
+    const upload = await uploadCsv(csv, { saveTo: makeDriveFolder() })
+    return (await waitForJob(upload.body.jobId)).body
+  })
+
+  assert.deepEqual([job.savedCount, job.recent.length], [15, 12])
+  assert.deepEqual(settledNumbers(job), numbers)
+  assert.deepEqual(job.settled.find((song) => song.number === 3), {
+    number: 3,
+    title: 'Tune 3',
+    artist: 'Someone',
+    videoId: 'Tune3000000' // the upload that was saved
+  })
+})
+
+test('songs skipped as already saved or copied in are settled, a row listed twice or a song to review is not', async () => {
+  const drive = makeDriveFolder()
+  const [playlist, world] = ['My Playlist', 'World'].map((name) => path.join(drive, name))
+  fs.mkdirSync(playlist)
+  fs.mkdirSync(world)
+  writeTaggedSong(playlist, 'Song A.mp3', { title: 'Song A', artist: 'Someone' })
+  writeTaggedSong(world, 'Song B.mp3', { title: 'Song B', artist: 'Someone' })
+  const searchVideos = async (query) => (query.startsWith('Song D') ? [] : searchSomeone(query))
+
+  const { running, job } = await withServices({ ...OFFLINE_SONGS, searchVideos }, async () => {
+    const csv = 'Track Name,Artist\n' + ['A', 'B', 'C', 'C', 'D'].map((song) => `Song ${song},Someone\n`).join('')
+    const upload = await uploadCsv(csv, { saveTo: drive, skipExisting: '1' })
+    const running = await progressOf(upload.body.jobId)
+    return { running, job: (await waitForJob(upload.body.jobId)).body }
+  })
+
+  assert.equal(running.status, 'running')
+  assert.equal('settled' in running, false, 'the list only comes once the run is over')
+  assert.deepEqual([job.savedCount, job.reusedCount, job.skippedCount, job.reviewCount], [2, 1, 2, 1])
+  assert.deepEqual(settledNumbers(job), [1, 2, 3])
+  // which upload the two that were there already came from isn't known
+  assert.deepEqual(job.settled.filter((song) => song.videoId === null).map((song) => song.number), [1, 2])
+})
+
+test('a ZIP run that fails settles nothing, since none of its songs arrived', async () => {
+  // room for the songs, but none left for the ZIP
+  const job = await withFreeSpace([1024 * MB, 0], () =>
+    withServices(OFFLINE_SONGS, async () => {
+      const started = await postJson('/picks', { name: 'Road Trip', songs: [PICKED_SONG, OTHER_PICK] })
+      return (await waitForJob(started.body.jobId)).body
+    })
+  )
+
+  assert.deepEqual([job.status, job.savedCount], ['error', 2])
+  assert.deepEqual(job.settled, [])
+  assert.deepEqual(job.reviews.map((item) => item.title), ['Song A', 'Song B'])
+})
+
+test('a picked song the folder already has is skipped, not saved again as "Song A (2)"', async () => {
+  const drive = makeDriveFolder()
+  writeTaggedSong(drive, 'Song A.mp3', PICKED_SONG)
+
+  const { job, urls } = await runPicksInto(drive, [PICKED_SONG, OTHER_PICK])
+
+  assert.deepEqual(urls, ['https://www.youtube.com/watch?v=bbbbbbbbbbb'])
+  assert.deepEqual([job.status, job.savedCount, job.skippedCount, job.done], ['saved', 1, 1, 2])
+  assert.equal(job.events[0].text, '↷ Song A — already in the folder')
+  assert.deepEqual(job.settled.map((song) => [song.title, song.videoId]), [['Song A', null], ['Song B', 'bbbbbbbbbbb']])
+  assert.deepEqual(job.reviews, [])
+  assert.deepEqual(fs.readdirSync(drive).sort(), ['Song A.mp3', 'Song B.mp3'])
+})
+
+test('songs picked a second time, some at a time, are all found again under the names they were saved by', async () => {
+  const drive = makeDriveFolder()
+  const songs = [
+    { title: 'Babydoll', artist: 'Dominic Fike' },
+    { title: 'Babydoll', artist: 'Jamie Miller,Someone' },
+    { title: 'तुम ही हो', artist: 'Arijit Singh;Mithoon' },
+    { title: 'Beyonce\u0301: Who?/Why', artist: 'AC/DC' },
+    { title: '1999 - Remastered', artist: 'Prince' },
+    { title: 'Interlude', artist: 'Prince' },
+    { title: 'Interlude (2)', artist: 'Prince' }
+  ].map((song, i) => ({ ...song, videoId: `video-${i}`.padEnd(11, '0'), number: i + 1, trackTotal: 120 }))
+
+  const first = await runPicksInto(drive, songs, { numberTracks: true })
+  const files = fs.readdirSync(drive).sort()
+  // the two Babydolls no longer show up as sharing a title
+  const again = [
+    await runPicksInto(drive, songs.filter((song) => song.number % 2 === 1)),
+    await runPicksInto(drive, songs.filter((song) => song.number % 2 === 0))
+  ]
+
+  assert.equal(first.job.savedCount, songs.length)
+  assert.deepEqual(again.map(({ job }) => [job.savedCount, job.skippedCount]), [[0, 4], [0, 3]])
+  assert.deepEqual(again.flatMap(({ urls }) => urls), [])
+  assert.deepEqual(fs.readdirSync(drive).sort(), files)
+})
+
+test('a picked song saved before Stop is settled, not listed again', async () => {
+  const downloadMP3 = (url, ...rest) =>
+    url.endsWith(PICKED_SONG.videoId) ? downloadSilence(url, ...rest) : downloadUntilStopped(url, ...rest)
+
+  const job = await withServices({ ...OFFLINE_SONGS, downloadMP3 }, async () => {
+    const started = await postJson('/picks', { name: 'Road Trip', parallel: 1, songs: [PICKED_SONG, OTHER_PICK] })
+    await waitForProgress(started.body.jobId, (running) => running.savedCount === 1)
+    await control(started.body.jobId, 'stop')
+    return (await waitForJob(started.body.jobId)).body
+  })
+
+  assert.deepEqual(settledNumbers(job), [1])
+  assert.deepEqual(job.reviews.map((item) => item.title), ['Song B'])
+})
+
+test('a song saved as "Why (2).mp3" beside another band\'s song is found again', async () => {
+  const drive = makeDriveFolder()
+  writeTaggedSong(drive, 'Why.mp3', { title: 'Why?', artist: 'Another Band' })
+  const pick = { title: 'Why?', artist: 'Pritam', videoId: 'aaaaaaaaaaa' }
+
+  await runPicksInto(drive, [pick])
+  const { job } = await runPicksInto(drive, [pick])
+
+  assert.deepEqual([job.savedCount, job.skippedCount], [0, 1])
+  assert.deepEqual(fs.readdirSync(drive).sort(), ['Why (2).mp3', 'Why.mp3'])
+})
+
+test('a title that starts like a track number is found again in a folder without numbers', async () => {
+  const drive = makeDriveFolder()
+  const pick = { title: '1999 - Remastered', artist: 'Prince', videoId: 'aaaaaaaaaaa' }
+
+  await runPicksInto(drive, [pick])
+  await runPicksInto(drive, [pick])
+
+  assert.deepEqual(fs.readdirSync(drive), ['1999 - Remastered.mp3'])
+})
+
+test('tags that differ from the pick only in capitals or in how an accent is written are the same song', async () => {
+  const drive = makeDriveFolder()
+  writeTaggedSong(drive, 'SONG \u00c9.mp3', { title: 'SONG \u00c9', artist: 'SOMEONE' })
+
+  const { job } = await runPicksInto(drive, [{ title: 'Song e\u0301', artist: 'Someone', videoId: 'aaaaaaaaaaa' }])
+
+  assert.deepEqual([job.savedCount, job.skippedCount], [0, 1])
+})
+
+test('a song saved with its artists in another order, or separated another way, is the same song', async () => {
+  const drive = makeDriveFolder()
+  writeTaggedSong(drive, 'Raabta.mp3', { title: 'Raabta', artist: 'Pritam,Arijit Singh' })
+
+  const { job } = await runPicksInto(drive, [{ ...PICKED_SONG, title: 'Raabta', artist: 'Arijit Singh & Pritam' }])
+
+  assert.deepEqual([job.savedCount, job.skippedCount], [0, 1])
+  assert.deepEqual(fs.readdirSync(drive), ['Raabta.mp3'])
+})
+
+test('a file that only looks like the picked song never stands in for it', async () => {
+  const pick = { title: 'Why?', artist: 'Pritam,Atif Aslam', videoId: 'aaaaaaaaaaa' }
+  const others = {
+    "another artist's song": { title: 'Why?', artist: 'Another Band,Pritam' },
+    'another song by the same main artist': { title: 'Why?', artist: 'Pritam,Arijit Singh' },
+    'a song by only one of its artists': { title: 'Why?', artist: 'Pritam' },
+    'a song with one artist more': { title: 'Why?', artist: 'Pritam,Atif Aslam,KK' },
+    'a song whose title only differs in what a file name can hold': { title: 'Why', artist: 'Pritam,Atif Aslam' },
+    'a song called "Why (2)"': { title: 'Why (2)', artist: 'Pritam,Atif Aslam', fileName: 'Why (2).mp3' },
+    'a file with no tags to tell': null
+  }
+
+  for (const [what, other] of Object.entries(others)) {
+    const drive = makeDriveFolder()
+    if (other) writeTaggedSong(drive, other.fileName ?? 'Why.mp3', other)
+    else fs.writeFileSync(path.join(drive, 'Why.mp3'), silentMp3())
+
+    const { job } = await runPicksInto(drive, [pick])
+
+    assert.deepEqual([job.savedCount, job.skippedCount], [1, 0], what)
+    assert.deepEqual(fs.readdirSync(drive).sort(), ['Why (2).mp3', 'Why.mp3'], what)
+  }
+})
+
+test('artists whose names differ only in Hindi vowel signs or in brackets are not the same', async () => {
+  for (const [saved, picked] of [['अमित कुमार', 'अमृता कुमारी'], ['The Beat (UK)', 'The Beat (US)']]) {
+    const drive = makeDriveFolder()
+    writeTaggedSong(drive, 'Song A.mp3', { title: 'Song A', artist: saved })
+
+    const { job } = await runPicksInto(drive, [{ ...PICKED_SONG, artist: picked }])
+
+    assert.deepEqual([job.savedCount, job.skippedCount], [1, 0], picked)
+  }
+})
+
+test('another version of a song the folder has is saved beside it when asked for (saveAgain)', async () => {
+  const drive = makeDriveFolder()
+  writeTaggedSong(drive, 'Song A.mp3', PICKED_SONG)
+
+  const { job } = await runPicksInto(drive, [{ ...PICKED_SONG, saveAgain: true }])
+  const unclear = await postJson('/picks', { name: 'Road Trip', songs: [{ ...PICKED_SONG, saveAgain: 'yes' }] })
+
+  assert.deepEqual([job.savedCount, job.skippedCount], [1, 0])
+  assert.deepEqual(fs.readdirSync(drive).sort(), ['Song A (2).mp3', 'Song A.mp3'])
+  assert.equal(unclear.status, 400)
+  assert.equal(unclear.body.error, "Song 1's saveAgain must be true or false.")
+})
+
+test('a picked song the folder already has does not come back on the list when the run fails', async () => {
+  const drive = makeDriveFolder()
+  writeTaggedSong(drive, 'Song A.mp3', PICKED_SONG)
+
+  const { job } = await withFreeSpace([0], () => runPicksInto(drive, [PICKED_SONG, OTHER_PICK]))
+
+  assert.equal(job.status, 'error')
+  assert.deepEqual(job.reviews.map((item) => [item.title, item.reason]), [
+    ['Song B', 'Not downloaded: the run failed']
+  ])
+  assert.deepEqual(settledNumbers(job), [1])
+})
